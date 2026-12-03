@@ -118,10 +118,12 @@ final class UniFiModel {
 
     private let settingsURL: URL
     private let cacheURL: URL
+    private let saveQueue = DispatchQueue(label: "moe.uwucocoa.Netfees.unifi-cache", qos: .utility)
     private var client: UniFiClient?
     private var reports: [String: UniFiReport] = [:]
     private var clientReports: [String: UniFiClientsReport] = [:]
     private var lastCacheWrite = Date.distantPast
+    private var cacheDirty = false
     private var retryAfter = Date.distantPast
     private var failures = 0
     private var latestRate: Traffic?
@@ -131,8 +133,10 @@ final class UniFiModel {
     private var timer: Timer?
     private var generation = UUID()
     private var isRunning = false
+    private var isDetailVisible = false
+    private var pendingDetailRefresh = false
 
-    private struct Cache: Codable {
+    private struct Cache: Codable, Sendable {
         let account: String
         let reports: [String: UniFiReport]
         var clients: [String: UniFiClientsReport]?
@@ -157,27 +161,57 @@ final class UniFiModel {
         }
     }
 
+    private var shouldPoll: Bool {
+        isRunning && isEnabled && (showsInMenuBar || isDetailVisible)
+    }
+
+    func setVisibility(detailVisible: Bool) {
+        let becameVisible = detailVisible && !isDetailVisible
+        isDetailVisible = detailVisible
+        if !detailVisible { pendingDetailRefresh = false }
+        reconcileTimer()
+        if becameVisible {
+            if task != nil { pendingDetailRefresh = true }
+            else { refresh(force: true) }
+        }
+    }
+
+    private func reconcileTimer() {
+        guard shouldPoll else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        if timer == nil {
+            let interval = Double(refreshInterval)
+            timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+            timer?.tolerance = min(1, max(0.1, interval * 0.2))
+        }
+    }
+
     func start() {
         isRunning = true
         guard isEnabled else { return }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: Double(refreshInterval), repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
-        }
-        timer?.tolerance = min(1, Double(refreshInterval) / 10)
-        refresh()
+        timer = nil
+        reconcileTimer()
+        if shouldPoll { refresh() }
     }
 
     func stop() {
-        try? saveCache()
+        flushCacheSync()
         isRunning = false
         generation = UUID()
         timer?.invalidate()
         timer = nil
         task?.cancel()
         task = nil
+        client?.invalidate()
         client = nil
         isRefreshing = false
+        pendingDetailRefresh = false
         latestRate = nil
         rateUpdatedAt = nil
         stationsUpdatedAt = nil
@@ -189,6 +223,7 @@ final class UniFiModel {
         task?.cancel()
         task = nil
         isRefreshing = false
+        pendingDetailRefresh = false
         self.period = period
         error = nil
         clientsError = nil
@@ -209,7 +244,7 @@ final class UniFiModel {
 
     func refresh(force: Bool = false) {
         guard isRunning, isEnabled, let config = configuration, task == nil,
-              force || Date() >= retryAfter else { return }
+              force || (shouldPoll && Date() >= retryAfter) else { return }
         if client == nil {
             do {
                 let key = try UniFiKeychain.read(account: config.keychainAccount, endpoint: config.endpoint, certificatePin: config.certificatePin)
@@ -225,68 +260,104 @@ final class UniFiModel {
         guard let client else { return }
         let token = generation
         let requestedPeriod = period
+        let includeDetails = isDetailVisible || force
         isRefreshing = true
         task = Task { [weak self] in
             guard let self else { return }
             @MainActor func current() -> Bool { !Task.isCancelled && self.generation == token }
+            var changedVisibleState = false
+            let previousToday = self.reports[UniFiPeriod.today.rawValue]
+            let previousTodayError = self.todayError
+            let wasTodayStale = self.isTodayStale
             do {
                 let today = try await client.report(site: config.site, period: .today)
                 guard current() else { return }
+                let todayChanged = previousToday?.traffic != today.traffic
+                    || previousToday?.buckets.count != today.buckets.count
+                    || previousTodayError != nil
+                    || wasTodayStale
                 self.reports[UniFiPeriod.today.rawValue] = today
                 self.todayError = nil
                 self.error = nil
                 self.failures = 0
                 self.retryAfter = .distantPast
-                self.onUpdate?()
+                if todayChanged {
+                    self.cacheDirty = true
+                    changedVisibleState = true
+                    self.onUpdate?()
+                }
             } catch {
                 guard current() else { return }
-                self.todayError = Self.message(error)
+                let message = Self.message(error)
+                if self.todayError != message { changedVisibleState = true }
+                self.todayError = message
                 if requestedPeriod == .today { self.error = self.todayError }
                 self.failures = min(self.failures + 1, 6)
                 self.retryAfter = Date().addingTimeInterval(max(Double(self.refreshInterval), min(60, pow(2, Double(self.failures)))))
             }
-            if requestedPeriod != .today,
-               force || self.report == nil || Date().timeIntervalSince(self.report!.fetchedAt) >= 60 {
-                do {
-                    let report = try await client.report(site: config.site, period: requestedPeriod)
-                    guard current() else { return }
-                    self.reports[requestedPeriod.rawValue] = report
-                    self.error = nil
-                } catch {
-                    guard current() else { return }
-                    self.error = Self.message(error)
+            if includeDetails {
+                if requestedPeriod != .today,
+                   force || self.report == nil || Date().timeIntervalSince(self.report!.fetchedAt) >= 60 {
+                    do {
+                        let report = try await client.report(site: config.site, period: requestedPeriod)
+                        guard current() else { return }
+                        self.reports[requestedPeriod.rawValue] = report
+                        self.error = nil
+                        self.cacheDirty = true
+                    } catch {
+                        guard current() else { return }
+                        self.error = Self.message(error)
+                    }
                 }
-            }
-            let rate = try? await client.wanRate(site: config.site)
-            guard current() else { return }
-            self.latestRate = rate
-            self.rateUpdatedAt = rate == nil ? nil : Date()
-            do {
-                let stations = try await client.stations(site: config.site)
-                guard current() else { return }
-                self.stations = stations
-                self.stationsUpdatedAt = Date()
-                let cached = self.clientsReport
-                if force || cached == nil || requestedPeriod == .today || Date().timeIntervalSince(cached!.fetchedAt) >= 60 {
-                    let clients = try await client.clients(site: config.site, period: requestedPeriod, stations: stations)
+                if requestedPeriod == .today {
+                    let rate = try? await client.wanRate(site: config.site)
                     guard current() else { return }
-                    self.clientReports[requestedPeriod.rawValue] = clients
+                    self.latestRate = rate
+                    self.rateUpdatedAt = rate == nil ? nil : Date()
                 }
-                self.clientsError = nil
-            } catch {
-                guard current() else { return }
-                self.clientsError = Self.message(error)
+                let stationsCooldown = max(2.0, Double(self.refreshInterval))
+                let shouldFetchStations = force || self.stationsUpdatedAt == nil
+                    || Date().timeIntervalSince(self.stationsUpdatedAt!) >= stationsCooldown
+                if shouldFetchStations {
+                    do {
+                        let stations = try await client.stations(site: config.site)
+                        guard current() else { return }
+                        self.stations = stations
+                        self.stationsUpdatedAt = Date()
+                        self.cacheDirty = true
+                        let cached = self.clientsReport
+                        let clientsCooldown: TimeInterval = requestedPeriod == .today
+                            ? max(15.0, Double(self.refreshInterval))
+                            : 60.0
+                        if force || cached == nil || Date().timeIntervalSince(cached!.fetchedAt) >= clientsCooldown {
+                            let clients = try await client.clients(site: config.site, period: requestedPeriod, stations: stations)
+                            guard current() else { return }
+                            self.clientReports[requestedPeriod.rawValue] = clients
+                            self.cacheDirty = true
+                        }
+                        self.clientsError = nil
+                    } catch {
+                        guard current() else { return }
+                        self.clientsError = Self.message(error)
+                    }
+                }
+                changedVisibleState = true
             }
             guard current() else { return }
-            if Date().timeIntervalSince(self.lastCacheWrite) >= 30 {
-                do { try self.saveCache() }
-                catch { self.settingsError = UniFiStorageError.configuration.localizedDescription }
+            if self.cacheDirty, Date().timeIntervalSince(self.lastCacheWrite) >= 60 {
+                self.saveCacheAsync()
             }
             self.isRefreshing = false
             self.task = nil
-            self.onUpdate?()
+            if self.pendingDetailRefresh, self.isDetailVisible {
+                self.pendingDetailRefresh = false
+                self.refresh(force: true)
+            }
+            if changedVisibleState || self.isDetailVisible {
+                self.onUpdate?()
+            }
         }
-        onUpdate?()
+        if isDetailVisible { onUpdate?() }
     }
 
     private static func message(_ error: Error) -> String {
@@ -312,7 +383,8 @@ final class UniFiModel {
         settingsError = nil
         error = nil
         if !sameSite { reports = [:]; clientReports = [:]; stations = [:] }
-        try? saveCache()
+        cacheDirty = true
+        flushCacheSync()
         if let oldAccount { try? UniFiKeychain.delete(account: oldAccount) }
         if wasRunning { start() }
         onUpdate?()
@@ -334,7 +406,9 @@ final class UniFiModel {
     func disconnect() throws {
         if let config = configuration { try UniFiKeychain.delete(account: config.keychainAccount) }
         let wasRunning = isRunning
+        cacheDirty = false
         stop()
+        saveQueue.sync {}
         isRunning = wasRunning
         configuration = nil
         reports = [:]
@@ -350,9 +424,35 @@ final class UniFiModel {
         }
     }
 
-    private func saveCache() throws {
-        guard let config = configuration else { return }
-        try JSONEncoder().encode(Cache(account: config.keychainAccount, reports: reports, clients: clientReports, stations: stations)).write(to: cacheURL, options: .atomic)
+    private func saveCacheAsync() {
+        guard let config = configuration, cacheDirty else { return }
+        let snapshot = Cache(account: config.keychainAccount, reports: reports, clients: clientReports, stations: stations)
+        let url = cacheURL
+        cacheDirty = false
         lastCacheWrite = Date()
+        saveQueue.async { [weak self] in
+            do {
+                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.cacheDirty = true
+                    self?.settingsError = UniFiStorageError.configuration.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func flushCacheSync() {
+        guard let config = configuration, cacheDirty else {
+            saveQueue.sync {}
+            return
+        }
+        let snapshot = Cache(account: config.keychainAccount, reports: reports, clients: clientReports, stations: stations)
+        let url = cacheURL
+        cacheDirty = false
+        lastCacheWrite = Date()
+        saveQueue.sync {
+            try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+        }
     }
 }

@@ -3,14 +3,59 @@ import Foundation
 import Security
 
 public final class UniFiTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static let hexDigits = Array("0123456789abcdef".utf8)
     private let endpoint: UniFiEndpoint
     private let certificatePin: String?
+    private let session: URLSession
     private let lock = NSLock()
     private var rejectedFingerprint: String?
+
+    private final class TaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let transport: UniFiTransport
+        private let lock = NSLock()
+        private var rejectedFingerprint: String?
+
+        init(transport: UniFiTransport) {
+            self.transport = transport
+        }
+
+        func takeRejectedFingerprint() -> String? {
+            lock.withLock { rejectedFingerprint }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            transport.handleChallenge(challenge, onReject: { fingerprint in
+                self.lock.withLock { self.rejectedFingerprint = fingerprint }
+            }, completionHandler: completionHandler)
+        }
+    }
 
     public init(endpoint: UniFiEndpoint, certificatePin: String? = nil) {
         self.endpoint = endpoint
         self.certificatePin = certificatePin
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
+        configuration.httpMaximumConnectionsPerHost = 2
+        session = URLSession(configuration: configuration)
+        super.init()
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    public func invalidate() {
+        session.invalidateAndCancel()
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -20,6 +65,13 @@ public final class UniFiTransport: NSObject, URLSessionTaskDelegate, @unchecked 
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        handleChallenge(challenge, onReject: { fingerprint in
+            self.lock.withLock { self.rejectedFingerprint = fingerprint }
+        }, completionHandler: completionHandler)
+    }
+
+    private func handleChallenge(_ challenge: URLAuthenticationChallenge, onReject: (String) -> Void,
+                                 completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               challenge.protectionSpace.host.lowercased() == endpoint.url.host?.lowercased(),
               let trust = challenge.protectionSpace.serverTrust,
@@ -27,28 +79,31 @@ public final class UniFiTransport: NSObject, URLSessionTaskDelegate, @unchecked 
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
-        let fingerprint = SHA256.hash(data: SecCertificateCopyData(certificate) as Data).map { String(format: "%02x", $0) }.joined()
+        let fingerprint = Self.sha256Hex(SecCertificateCopyData(certificate) as Data)
         if let certificatePin {
             if fingerprint == certificatePin { completionHandler(.useCredential, URLCredential(trust: trust)); return }
         } else if SecTrustEvaluateWithError(trust, nil) {
             completionHandler(.useCredential, URLCredential(trust: trust))
             return
         }
-        lock.withLock { rejectedFingerprint = fingerprint }
+        onReject(fingerprint)
         completionHandler(.cancelAuthenticationChallenge, nil)
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(hexDigits[Int(byte >> 4)])
+            bytes.append(hexDigits[Int(byte & 0x0f)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public func request(path: String, key: String, query: [URLQueryItem] = [], body: Data? = nil) async throws -> Data {
         guard !key.isEmpty, !key.contains(where: { $0.isNewline }) else { throw UniFiError.key }
-        lock.withLock { rejectedFingerprint = nil }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        let taskDelegate = TaskDelegate(transport: self)
         var request = URLRequest(url: endpoint.url(path: path, query: query))
         request.httpMethod = body == nil ? "GET" : "POST"
         request.httpBody = body
@@ -57,10 +112,10 @@ public final class UniFiTransport: NSObject, URLSessionTaskDelegate, @unchecked 
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         let data: Data
         let response: URLResponse
-        do { (data, response) = try await session.data(for: request) }
+        do { (data, response) = try await session.data(for: request, delegate: taskDelegate) }
         catch {
             if Task.isCancelled { throw CancellationError() }
-            if let fingerprint = lock.withLock({ rejectedFingerprint }) { throw UniFiError.certificate(fingerprint) }
+            if let fingerprint = taskDelegate.takeRejectedFingerprint() { throw UniFiError.certificate(fingerprint) }
             throw UniFiError.connection
         }
         guard let http = response as? HTTPURLResponse else { throw UniFiError.response }
@@ -87,6 +142,10 @@ public actor UniFiClient {
     public init(endpoint: UniFiEndpoint, key: String, certificatePin: String? = nil) {
         transport = UniFiTransport(endpoint: endpoint, certificatePin: certificatePin)
         self.key = key
+    }
+
+    public nonisolated func invalidate() {
+        transport.invalidate()
     }
 
     public func sites() async throws -> [UniFiSite] {
@@ -132,27 +191,27 @@ public actor UniFiClient {
     public func clients(site: UniFiSite, period: UniFiPeriod, stations: [String: UniFiStation], now: Date = Date()) async throws -> UniFiClientsReport {
         let window = period.window(at: now)
         let modern = try await isModern()
-        let pages: [Data]
-        if modern { pages = [try await series(schema: "wanTrafficBySiteByClient", site: site, period: period, window: window)] }
-        else {
-            var result: [Data] = []
-            var start = window.start
-            while start < window.end {
-                try Task.checkCancellation()
-                let end = min(start.addingTimeInterval(86_400), window.end)
-                result += try await clientPages(site: site, start: start, end: end)
-                start = end
-            }
-            pages = result
+        if modern {
+            let data = try await series(schema: "wanTrafficBySiteByClient", site: site, period: period, window: window)
+            return try UniFiParser.clients([data], modern: true, site: site, stations: stations, period: period, window: window)
         }
-        return try UniFiParser.clients(pages, modern: modern, site: site, stations: stations, period: period, window: window)
+        var parsedPages: [[[String: Any]]] = []
+        var start = window.start
+        while start < window.end {
+            try Task.checkCancellation()
+            let end = min(start.addingTimeInterval(86_400), window.end)
+            parsedPages += try await clientPages(site: site, start: start, end: end)
+            start = end
+        }
+        return try UniFiParser.clients(parsedPages: parsedPages, modern: false, site: site, stations: stations, period: period, window: window)
     }
 
-    private func clientPages(site: UniFiSite, start: Date, end: Date) async throws -> [Data] {
+    private func clientPages(site: UniFiSite, start: Date, end: Date) async throws -> [[[String: Any]]] {
         let body = try JSONSerialization.data(withJSONObject: ["attrs": ["time", "rx_bytes", "tx_bytes"],
             "start": Int64(start.timeIntervalSince1970 * 1000), "end": Int64(end.timeIntervalSince1970 * 1000)])
         let data = try await transport.request(path: "api/s/\(site.name)/stat/report/hourly.user", key: key, body: body)
-        if try UniFiParser.rows(data).count < 3000 { return [data] }
+        let rows = try UniFiParser.rows(data)
+        if rows.count < 3000 { return [rows] }
         let middle = Date(timeIntervalSince1970: floor((start.timeIntervalSince1970 + end.timeIntervalSince1970) / 7200) * 3600)
         guard middle > start, middle < end else { throw UniFiError.response }
         let first = try await clientPages(site: site, start: start, end: middle)

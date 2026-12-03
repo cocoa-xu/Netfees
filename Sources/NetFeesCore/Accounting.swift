@@ -66,6 +66,83 @@ public struct DailyRecord: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+private final class DayKeyCache: @unchecked Sendable {
+    static let shared = DayKeyCache()
+
+    private struct Entry {
+        let calendar: Calendar
+        var interval: DateInterval?
+        var key: String?
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    func calendar(for timeZoneIdentifier: String) -> Calendar {
+        lock.withLock {
+            if let entry = entries[timeZoneIdentifier] { return entry.calendar }
+            let calendar = Self.makeCalendar(timeZoneIdentifier)
+            entries[timeZoneIdentifier] = Entry(calendar: calendar)
+            return calendar
+        }
+    }
+
+    func dayInfo(for date: Date, timeZoneIdentifier: String) -> (interval: DateInterval, key: String)? {
+        lock.withLock {
+            var entry = entries[timeZoneIdentifier] ?? Entry(calendar: Self.makeCalendar(timeZoneIdentifier))
+            if let interval = entry.interval, let key = entry.key,
+               date >= interval.start, date < interval.end {
+                return (interval, key)
+            }
+            guard let interval = entry.calendar.dateInterval(of: .day, for: date) else { return nil }
+            let parts = entry.calendar.dateComponents([.year, .month, .day], from: date)
+            guard let year = parts.year, let month = parts.month, let day = parts.day else { return nil }
+            let key = Self.formatDayKey(year: year, month: month, day: day)
+            entry.interval = interval
+            entry.key = key
+            entries[timeZoneIdentifier] = entry
+            return (interval, key)
+        }
+    }
+
+    func dayKey(for date: Date, timeZoneIdentifier: String) -> String {
+        if let info = dayInfo(for: date, timeZoneIdentifier: timeZoneIdentifier) {
+            return info.key
+        }
+        let cal = calendar(for: timeZoneIdentifier)
+        let parts = cal.dateComponents([.year, .month, .day], from: date)
+        return Self.formatDayKey(year: parts.year!, month: parts.month!, day: parts.day!)
+    }
+
+    private static func makeCalendar(_ timeZoneIdentifier: String) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? .gmt
+        return calendar
+    }
+
+    private static func formatDayKey(year: Int, month: Int, day: Int) -> String {
+        let y = max(0, year)
+        let m = max(0, month)
+        let d = max(0, day)
+        let bytes: [UInt8] = [
+            UInt8(48 + (y / 1000) % 10),
+            UInt8(48 + (y / 100) % 10),
+            UInt8(48 + (y / 10) % 10),
+            UInt8(48 + y % 10),
+            UInt8(ascii: "-"),
+            UInt8(48 + (m / 10) % 10),
+            UInt8(48 + m % 10),
+            UInt8(ascii: "-"),
+            UInt8(48 + (d / 10) % 10),
+            UInt8(48 + d % 10)
+        ]
+        if y >= 10000 {
+            return String(format: "%04d-%02d-%02d", year, month, day)
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+}
+
 public struct Ledger: Codable, Sendable {
     public var version = 1
     public var startedAt: Date
@@ -81,18 +158,16 @@ public struct Ledger: Codable, Sendable {
     }
 
     public var calendar: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? .gmt
-        return calendar
+        DayKeyCache.shared.calendar(for: timeZoneIdentifier)
     }
 
     public func dayKey(_ date: Date) -> String {
-        let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+        DayKeyCache.shared.dayKey(for: date, timeZoneIdentifier: timeZoneIdentifier)
     }
 
     public func record(on date: Date) -> DailyRecord {
-        records[dayKey(date)] ?? DailyRecord(id: dayKey(date))
+        let key = dayKey(date)
+        return records[key] ?? DailyRecord(id: key)
     }
 
     public var sortedRecords: [DailyRecord] {
@@ -124,13 +199,13 @@ public struct Ledger: Codable, Sendable {
         var cursor = start
         var remaining = traffic
         while cursor < end {
-            guard let interval = calendar.dateInterval(of: .day, for: cursor) else { break }
-            let boundary = min(interval.end, end)
+            guard let info = DayKeyCache.shared.dayInfo(for: cursor, timeZoneIdentifier: timeZoneIdentifier) else { break }
+            let boundary = min(info.interval.end, end)
             let seconds = boundary.timeIntervalSince(cursor)
             let final = boundary == end
             let received = final ? remaining.received : min(remaining.received, UInt64(Double(traffic.received) * seconds / duration))
             let sent = final ? remaining.sent : min(remaining.sent, UInt64(Double(traffic.sent) * seconds / duration))
-            let key = dayKey(cursor)
+            let key = info.key
             var record = records[key] ?? DailyRecord(id: key)
             record.downloadBytes += received
             record.uploadBytes += sent
@@ -165,7 +240,7 @@ public struct InitialTrafficImport: Codable, Equatable, Sendable {
     public var fee: Decimal { Tariff.fee(downloadBytes: traffic.received) }
 }
 
-public struct LedgerStore {
+public struct LedgerStore: Sendable {
     public let url: URL
     public init(url: URL) { self.url = url }
 

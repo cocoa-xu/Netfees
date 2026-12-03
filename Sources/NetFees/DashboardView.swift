@@ -39,6 +39,8 @@ final class DashboardView: FlippedView, NSTableViewDataSource, NSTableViewDelega
     private let appsTable = NSTableView()
     private let appsScroll = NSScrollView()
     private var applications: [ApplicationUsageRow] = []
+    private var lastAppsRevision: UInt64?
+    private var lastAppsDay: String?
     private let historyTitle = DashboardStyle.label("THE RUNNING TAB", size: 9, weight: .bold, color: .secondaryLabelColor)
     private let historyTotal = DashboardStyle.label(size: 40, weight: .light, monospaced: true)
     private let export = NSButton(title: "Export…", target: nil, action: nil)
@@ -50,6 +52,11 @@ final class DashboardView: FlippedView, NSTableViewDataSource, NSTableViewDelega
     private var history: [HistoryItem] = []
     private var historyItems: [String: HistoryItem] = [:]
     private var historyStructure: [String] = []
+    private var cachedHistoryChildrenRevision: [String: UInt64] = [:]
+    private var lastHistoryTodayID: String?
+    private var lastLayoutState: (Bool, Bool)?
+    var onSourceChange: ((Bool) -> Void)?
+    var isShowingUniFi: Bool { model.unifi.isEnabled && sources.selectedSegment == 1 }
     private let importAmount = DashboardStyle.label(size: 42, weight: .light, monospaced: true)
     private let importDownload = DashboardStyle.label(size: 12, monospaced: true)
     private let importUpload = DashboardStyle.label(size: 12, monospaced: true)
@@ -111,8 +118,10 @@ final class DashboardView: FlippedView, NSTableViewDataSource, NSTableViewDelega
     }
 
     func refresh() {
+        let wasShowingUniFi = sources.selectedSegment == 1
         if !model.unifi.isEnabled { sources.selectedSegment = 0 }
         let unifi = sources.selectedSegment == 1
+        if wasShowingUniFi != unifi { onSourceChange?(unifi) }
         let imported = model.pendingInitialImport
         sources.isHidden = !model.unifi.isEnabled || imported != nil
         tabs.isHidden = imported != nil
@@ -120,45 +129,56 @@ final class DashboardView: FlippedView, NSTableViewDataSource, NSTableViewDelega
         todayPage.isHidden = imported != nil || unifi || tabs.selectedSegment != 0
         historyPage.isHidden = imported != nil || unifi || tabs.selectedSegment != 1
         unifiPage.isHidden = imported != nil || !unifi
-        error.stringValue = model.error ?? ""
+        DashboardStyle.setText(error, model.error ?? "")
         error.isHidden = model.error == nil || unifi
         statusDot.textColor = model.error == nil ? .systemGreen : .systemOrange
-        status.stringValue = model.interfaces.isEmpty ? "Waiting for a network interface" : "Metering this Mac"
+        DashboardStyle.setText(status, model.interfaces.isEmpty ? "Waiting for a network interface" : "Metering this Mac")
         if unifi {
-            status.stringValue = "UniFi site statistics"
+            DashboardStyle.setText(status, "UniFi site statistics")
             statusDot.textColor = model.unifi.error == nil ? .systemGreen : .systemOrange
         }
         if let imported {
-            importAmount.stringValue = Display.euros(imported.fee, precise: true)
-            importDownload.stringValue = "↓ \(Display.bytes(imported.traffic.received)) downloaded"
-            importUpload.stringValue = "↑ \(Display.bytes(imported.traffic.sent)) uploaded"
+            DashboardStyle.setText(importAmount, Display.euros(imported.fee, precise: true))
+            DashboardStyle.setText(importDownload, "↓ \(Display.bytes(imported.traffic.received)) downloaded")
+            DashboardStyle.setText(importUpload, "↑ \(Display.bytes(imported.traffic.sent)) uploaded")
         } else if unifi {
             unifiPage.refresh()
         } else if tabs.selectedSegment == 0 {
-            fee.stringValue = Display.euros(model.today.fee, precise: true)
+            let todayRecord = model.today
+            DashboardStyle.setText(fee, Display.euros(todayRecord.fee, precise: true))
             fee.setAccessibilityLabel("Today's network cost")
-            tariff.stringValue = "↓ \(Display.bytes(model.today.downloadBytes)) × €0.055 / GB"
-            download.update(bytes: model.today.downloadBytes, rate: model.rate.received)
-            upload.update(bytes: model.today.uploadBytes, rate: model.rate.sent)
-            weekTotal.stringValue = Display.euros(model.lastWeek.reduce(0) { $0 + $1.fee }, precise: true)
-            chart.update(days: model.lastWeekDays, records: Dictionary(uniqueKeysWithValues: model.lastWeek.map { ($0.id, $0) }), today: model.today.id)
-            appsStatus.stringValue = model.applicationStatus
-            let updated = model.applications(on: model.today.id)
-            let changed = updated.map(\.id) != applications.map(\.id)
-            applications = updated
-            if changed {
-                let origin = appsScroll.contentView.bounds.origin
-                appsTable.reloadData()
-                appsScroll.contentView.scroll(to: origin)
+            DashboardStyle.setText(tariff, "↓ \(Display.bytes(todayRecord.downloadBytes)) × €0.055 / GB")
+            download.update(bytes: todayRecord.downloadBytes, rate: model.rate.received)
+            upload.update(bytes: todayRecord.uploadBytes, rate: model.rate.sent)
+            let weekDays = model.lastWeekDays
+            let weekRecords = weekDays.compactMap { model.ledger.records[$0] }
+            DashboardStyle.setText(weekTotal, Display.euros(weekRecords.reduce(0) { $0 + $1.fee }, precise: true))
+            chart.update(days: weekDays, records: Dictionary(uniqueKeysWithValues: weekRecords.map { ($0.id, $0) }), today: todayRecord.id)
+            DashboardStyle.setText(appsStatus, model.applicationStatus)
+            if lastAppsRevision != model.applicationRevision || lastAppsDay != todayRecord.id {
+                lastAppsRevision = model.applicationRevision
+                lastAppsDay = todayRecord.id
+                let updated = model.applications(on: todayRecord.id)
+                let changed = updated.map(\.id) != applications.map(\.id)
+                applications = updated
+                if changed {
+                    let origin = appsScroll.contentView.bounds.origin
+                    appsTable.reloadData()
+                    appsScroll.contentView.scroll(to: origin)
+                }
+                updateVisibleRows(appsTable)
+                appsEmpty.isHidden = !applications.isEmpty
             }
-            updateVisibleRows(appsTable)
-            appsEmpty.isHidden = !applications.isEmpty
         } else if tabs.selectedSegment == 1 {
-            historyTotal.stringValue = Display.euros(model.totalFee, precise: true)
-            historyZone.stringValue = "Stored on this Mac · \(model.ledger.timeZoneIdentifier)"
+            DashboardStyle.setText(historyTotal, Display.euros(model.totalFee, precise: true))
+            DashboardStyle.setText(historyZone, "Stored on this Mac · \(model.ledger.timeZoneIdentifier)")
             refreshHistory()
         }
-        needsLayout = true
+        let layoutState = (model.unifi.isEnabled, error.isHidden)
+        if lastLayoutState == nil || lastLayoutState! != layoutState {
+            lastLayoutState = layoutState
+            needsLayout = true
+        }
     }
 
     override func layout() {
@@ -275,6 +295,12 @@ final class DashboardView: FlippedView, NSTableViewDataSource, NSTableViewDelega
 
     private func refreshHistory() {
         let expanded = Set(history.filter { historyTable.isItemExpanded($0) }.map(\.key))
+        let todayID = model.today.id
+        if lastHistoryTodayID != todayID {
+            lastHistoryTodayID = todayID
+            cachedHistoryChildrenRevision.removeAll()
+        }
+        let appRevision = model.applicationRevision
         var updated: [HistoryItem] = []
         if let imported = model.ledger.includedInitialImport {
             let item = historyItem("import")
@@ -284,10 +310,15 @@ final class DashboardView: FlippedView, NSTableViewDataSource, NSTableViewDelega
         for day in model.ledger.sortedRecords {
             let item = historyItem(day.id)
             item.day = day
-            item.children = model.applications(on: day.id).map { application in
-                let child = historyItem("\(day.id)/\(application.id)")
-                child.application = application
-                return child
+            let needsChildrenRefresh = cachedHistoryChildrenRevision[day.id] == nil
+                || (day.id == todayID && cachedHistoryChildrenRevision[day.id] != appRevision)
+            if needsChildrenRefresh {
+                cachedHistoryChildrenRevision[day.id] = appRevision
+                item.children = model.applications(on: day.id).map { application in
+                    let child = historyItem("\(day.id)/\(application.id)")
+                    child.application = application
+                    return child
+                }
             }
             updated.append(item)
         }
@@ -359,6 +390,7 @@ final class DashboardView: FlippedView, NSTableViewDataSource, NSTableViewDelega
     }
 
     @objc private func changePage() {
+        onSourceChange?(isShowingUniFi)
         if sources.selectedSegment == 1 { unifiPage.setHistory(tabs.selectedSegment == 1) }
         refresh()
     }
