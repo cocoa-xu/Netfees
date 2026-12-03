@@ -2,7 +2,7 @@ import AppKit
 import Darwin
 import NetFeesCore
 
-struct ApplicationTraffic {
+struct ApplicationTraffic: Sendable {
     let identity: ApplicationIdentity
     var traffic: Traffic
 }
@@ -12,19 +12,15 @@ final class ApplicationMeter {
     var onSample: (([ApplicationTraffic], Date, Date) -> Void)?
     var onFailure: (() -> Void)?
     private var process: Process?
-    private var output: FileHandle?
-    private var parser = NettopParser()
-    private var previousDate: Date?
+    private var inputWrite: FileHandle?
+    private var worker: NettopWorker?
     private var generation = UUID()
-    private var identities = ApplicationIdentityResolver()
     private(set) var lastSnapshotAt = Date.distantPast
 
     var isRunning: Bool { process?.isRunning == true }
 
     func start() throws {
         guard !isRunning else { return }
-        parser = NettopParser()
-        previousDate = nil
         generation = UUID()
         let generation = generation
         let task = Process()
@@ -33,36 +29,41 @@ final class ApplicationMeter {
         guard openpty(&master, &slave, nil, nil, nil) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        let reader = FileHandle(fileDescriptor: master, closeOnDealloc: true)
+        var masterOwnedByWorker = false
+        defer { if !masterOwnedByWorker, master >= 0 { Darwin.close(master) } }
+
         let writer = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
         defer { try? writer.close() }
+
+        // nettop attaches a kqueue read source to stdin even with -L 0. Passing /dev/null
+        // causes an infinite EOF spin (~135% CPU). Keep a silent open pipe on stdin instead.
+        let inputPipe = Pipe()
+        let inputRead = inputPipe.fileHandleForReading
+        let inputWrite = inputPipe.fileHandleForWriting
+        defer { try? inputRead.close() }
+
         var attributes = termios()
-        guard fcntl(master, F_SETFD, FD_CLOEXEC) == 0,
+        let masterFlags = fcntl(master, F_GETFL)
+        guard masterFlags >= 0,
+              fcntl(master, F_SETFL, masterFlags | O_NONBLOCK) == 0,
+              fcntl(master, F_SETFD, FD_CLOEXEC) == 0,
               fcntl(slave, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(inputWrite.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0,
               tcgetattr(slave, &attributes) == 0 else {
+            try? inputWrite.close()
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         cfmakeraw(&attributes)
         guard tcsetattr(slave, TCSANOW, &attributes) == 0 else {
+            try? inputWrite.close()
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         task.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
         task.arguments = ["-P", "-L", "0", "-s", "2", "-n", "-d", "-x", "-t", "external", "-J", "bytes_in,bytes_out"]
         // A terminal keeps nettop line-buffered instead of delaying several CSV frames.
         task.standardOutput = writer
-        task.standardInput = FileHandle.nullDevice
+        task.standardInput = inputRead
         task.standardError = FileHandle.nullDevice
-        reader.readabilityHandler = { [weak self] handle in
-            var buffer = [UInt8](repeating: 0, count: 65_536)
-            let count = Darwin.read(handle.fileDescriptor, &buffer, buffer.count)
-            guard count > 0 else { handle.readabilityHandler = nil; return }
-            let data = Data(buffer.prefix(count))
-            let date = Date()
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == generation else { return }
-                self.receive(data, at: date)
-            }
-        }
         task.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == generation else { return }
@@ -71,12 +72,23 @@ final class ApplicationMeter {
         }
         do {
             try task.run()
+            let nettopWorker = NettopWorker(masterFD: master) { [weak self] applications, start, end, observedAt in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == generation else { return }
+                    self.lastSnapshotAt = observedAt
+                    if let start, let end {
+                        self.onSample?(applications, start, end)
+                    }
+                }
+            }
+            masterOwnedByWorker = true
             process = task
-            output = reader
+            self.inputWrite = inputWrite
+            worker = nettopWorker
             lastSnapshotAt = Date()
+            nettopWorker.start()
         } catch {
-            reader.readabilityHandler = nil
-            try? reader.close()
+            try? inputWrite.close()
             throw error
         }
     }
@@ -85,71 +97,181 @@ final class ApplicationMeter {
         generation = UUID()
         process?.terminationHandler = nil
         if process?.isRunning == true { process?.terminate() }
-        output?.readabilityHandler = nil
-        try? output?.close()
+        worker?.stop()
+        try? inputWrite?.close()
         process = nil
-        output = nil
-        previousDate = nil
+        inputWrite = nil
+        worker = nil
+    }
+}
+
+private final class NettopWorker: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "moe.uwucocoa.Netfees.nettop", qos: .utility)
+    private let masterFD: Int32
+    private let onFrame: @Sendable ([ApplicationTraffic], Date?, Date?, Date) -> Void
+    private var source: DispatchSourceRead?
+    private var buffer = [UInt8](repeating: 0, count: 65_536)
+    private var parser = NettopParser()
+    private var previousDate: Date?
+    private var identities = ApplicationIdentityResolver()
+    private var stopped = false
+
+    init(masterFD: Int32, onFrame: @escaping @Sendable ([ApplicationTraffic], Date?, Date?, Date) -> Void) {
+        self.masterFD = masterFD
+        self.onFrame = onFrame
     }
 
-    private func receive(_ data: Data, at date: Date) {
-        for snapshot in parser.append(data, at: date) {
-            lastSnapshotAt = date
-            defer { previousDate = snapshot.capturedAt }
-            // nettop's first delta-mode frame contains pre-existing cumulative bytes.
-            guard let previousDate, snapshot.capturedAt > previousDate else { continue }
-            var applications: [String: ApplicationTraffic] = [:]
-            for process in snapshot.processes {
-                let identity = identities.resolve(pid: process.pid, fallbackName: process.name)
-                var usage = applications[identity.id] ?? ApplicationTraffic(identity: identity, traffic: Traffic())
-                usage.traffic.received += process.traffic.received
-                usage.traffic.sent += process.traffic.sent
-                applications[identity.id] = usage
+    func start() {
+        queue.async { [self] in
+            guard !stopped else {
+                Darwin.close(masterFD)
+                return
             }
-            onSample?(Array(applications.values), previousDate, snapshot.capturedAt)
+            let readSource = DispatchSource.makeReadSource(fileDescriptor: masterFD, queue: queue)
+            readSource.setEventHandler { [weak self] in
+                self?.drainReadableBytes()
+            }
+            let fd = masterFD
+            readSource.setCancelHandler {
+                Darwin.close(fd)
+            }
+            source = readSource
+            readSource.resume()
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in
+            guard !stopped else { return }
+            stopped = true
+            if let source {
+                source.cancel()
+                self.source = nil
+            } else {
+                Darwin.close(masterFD)
+            }
+        }
+    }
+
+    private func drainReadableBytes() {
+        guard !stopped else { return }
+        while true {
+            let count = buffer.withUnsafeMutableBytes { ptr in
+                Darwin.read(masterFD, ptr.baseAddress, ptr.count)
+            }
+            if count > 0 {
+                let data = buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: count) }
+                processChunk(data, at: Date())
+            } else if count == 0 {
+                source?.cancel()
+                source = nil
+                stopped = true
+                return
+            } else {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                source?.cancel()
+                source = nil
+                stopped = true
+                return
+            }
+        }
+    }
+
+    private func processChunk(_ data: Data, at date: Date) {
+        for snapshot in parser.append(data, at: date) {
+            let previous = previousDate
+            previousDate = snapshot.capturedAt
+            // nettop's first delta-mode frame contains pre-existing cumulative bytes.
+            guard let previous, snapshot.capturedAt > previous else {
+                onFrame([], nil, nil, date)
+                continue
+            }
+            var applications: [String: ApplicationTraffic] = [:]
+            for process in snapshot.processes where process.traffic.received > 0 || process.traffic.sent > 0 {
+                let identity = identities.resolve(pid: process.pid, fallbackName: process.name, now: date)
+                if var existing = applications[identity.id] {
+                    existing.traffic.received += process.traffic.received
+                    existing.traffic.sent += process.traffic.sent
+                    applications[identity.id] = existing
+                } else {
+                    applications[identity.id] = ApplicationTraffic(identity: identity, traffic: process.traffic)
+                }
+            }
+            onFrame(Array(applications.values), previous, snapshot.capturedAt, date)
         }
     }
 }
 
-@MainActor
 private struct ApplicationIdentityResolver {
-    private struct CachedIdentity {
-        let startSeconds: UInt64
-        let startMicroseconds: UInt64
-        let identity: ApplicationIdentity
+    private enum CachedIdentity {
+        case verified(startSeconds: UInt64, startMicroseconds: UInt64, identity: ApplicationIdentity)
+        case unprivileged(fallbackName: String, expiresAt: Date, identity: ApplicationIdentity)
     }
-    private var cache: [Int32: CachedIdentity] = [:]
 
-    mutating func resolve(pid: Int32, fallbackName: String) -> ApplicationIdentity {
+    private var cache: [Int32: CachedIdentity] = [:]
+    private var bundleCache: [String: ApplicationIdentity] = [:]
+    private var pathBuffer = [UInt8](repeating: 0, count: 4_096)
+
+    mutating func resolve(pid: Int32, fallbackName: String, now: Date) -> ApplicationIdentity {
         let info = processInfo(pid)
-        if let info, let cached = cache[pid], cached.startSeconds == info.pbi_start_tvsec,
-           cached.startMicroseconds == info.pbi_start_tvusec { return cached.identity }
+        if let cached = cache[pid] {
+            switch cached {
+            case let .verified(startSeconds, startMicroseconds, identity):
+                if let info, startSeconds == info.pbi_start_tvsec, startMicroseconds == info.pbi_start_tvusec {
+                    return identity
+                }
+            case let .unprivileged(cachedName, expiresAt, identity):
+                if info == nil, cachedName == fallbackName, now < expiresAt {
+                    return identity
+                }
+            }
+        }
+
         let executable = executableURL(pid)
         var currentPID = pid
         var visited = Set<Int32>()
         var bundleURL: URL?
+        var currentExecutable = executable
         while currentPID > 1, visited.count < 20, visited.insert(currentPID).inserted {
-            if let url = executableURL(currentPID), let app = enclosingApplication(url) {
+            if let url = currentExecutable, let app = enclosingApplication(url) {
                 bundleURL = app
                 break
             }
-            guard let parent = processInfo(currentPID)?.pbi_ppid else { break }
+            let currentInfo = currentPID == pid ? info : processInfo(currentPID)
+            guard let parent = currentInfo?.pbi_ppid else { break }
             currentPID = Int32(parent)
+            currentExecutable = executableURL(currentPID)
         }
+
         let identity: ApplicationIdentity
-        if let bundleURL, let bundle = Bundle(url: bundleURL) {
-            let name = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-                ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
-                ?? bundleURL.deletingPathExtension().lastPathComponent
-            identity = ApplicationIdentity(id: bundle.bundleIdentifier.map { "bundle:\($0)" } ?? "app:\(bundleURL.path)",
-                                           name: name, bundlePath: bundleURL.path)
+        if let bundleURL {
+            if let cachedBundle = bundleCache[bundleURL.path] {
+                identity = cachedBundle
+            } else if let bundle = Bundle(url: bundleURL) {
+                let name = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                    ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
+                    ?? bundleURL.deletingPathExtension().lastPathComponent
+                let resolved = ApplicationIdentity(
+                    id: bundle.bundleIdentifier.map { "bundle:\($0)" } ?? "app:\(bundleURL.path)",
+                    name: name, bundlePath: bundleURL.path)
+                bundleCache[bundleURL.path] = resolved
+                identity = resolved
+            } else {
+                identity = ApplicationIdentity(id: executable.map { "process:\($0.path)" } ?? "process:\(fallbackName)",
+                                               name: executable?.lastPathComponent ?? fallbackName)
+            }
         } else {
             identity = ApplicationIdentity(id: executable.map { "process:\($0.path)" } ?? "process:\(fallbackName)",
                                            name: executable?.lastPathComponent ?? fallbackName)
         }
+
         if let info {
-            cache[pid] = CachedIdentity(startSeconds: info.pbi_start_tvsec,
-                                       startMicroseconds: info.pbi_start_tvusec, identity: identity)
+            cache[pid] = .verified(startSeconds: info.pbi_start_tvsec,
+                                   startMicroseconds: info.pbi_start_tvusec, identity: identity)
+        } else {
+            cache[pid] = .unprivileged(fallbackName: fallbackName,
+                                       expiresAt: now.addingTimeInterval(60), identity: identity)
         }
         if cache.count > 2_000 { cache = cache.filter { kill($0.key, 0) == 0 || errno == EPERM } }
         return identity
@@ -161,11 +283,12 @@ private struct ApplicationIdentityResolver {
         return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? info : nil
     }
 
-    private func executableURL(_ pid: Int32) -> URL? {
-        var buffer = [UInt8](repeating: 0, count: 4_096)
-        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+    private mutating func executableURL(_ pid: Int32) -> URL? {
+        let length = pathBuffer.withUnsafeMutableBytes { ptr in
+            proc_pidpath(pid, ptr.baseAddress, UInt32(ptr.count))
+        }
         guard length > 0 else { return nil }
-        return URL(fileURLWithPath: String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self))
+        return URL(fileURLWithPath: String(decoding: pathBuffer.prefix(Int(length)), as: UTF8.self))
     }
 
     private func enclosingApplication(_ executable: URL) -> URL? {

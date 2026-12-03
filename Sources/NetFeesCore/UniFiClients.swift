@@ -46,9 +46,14 @@ extension UniFiParser {
 
     public static func clients(_ pages: [Data], modern: Bool, site: UniFiSite, stations: [String: UniFiStation],
                                period: UniFiPeriod, window: DateInterval) throws -> UniFiClientsReport {
+        let parsedPages = try pages.map { try rows($0) }
+        return try clients(parsedPages: parsedPages, modern: modern, site: site, stations: stations, period: period, window: window)
+    }
+
+    static func clients(parsedPages: [[[String: Any]]], modern: Bool, site: UniFiSite, stations: [String: UniFiStation],
+                        period: UniFiPeriod, window: DateInterval) throws -> UniFiClientsReport {
         var grouped: [String: [UniFiBucket]] = [:]
-        for data in pages {
-            let entries = try rows(data)
+        for entries in parsedPages {
             if !modern, entries.count >= 3000 { throw UniFiError.response }
             for entry in entries {
                 if modern, entry["siteId"] as? String != site.id { continue }
@@ -81,6 +86,7 @@ extension UniFiParser {
             }
         }
         var clients: [UniFiClientUsage] = []
+        clients.reserveCapacity(grouped.count)
         for (id, buckets) in grouped {
             let report = try UniFiReport(buckets: buckets, period: period, window: window)
             clients.append(UniFiClientUsage(id: id, report: report))

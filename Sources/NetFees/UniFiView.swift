@@ -2,8 +2,11 @@ import AppKit
 import NetFeesCore
 
 final class UniFiView: FlippedView, NSTableViewDataSource, NSTableViewDelegate {
+    private static let wiredIcon = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: "Wired")
+    private static let wifiIcon = NSImage(systemSymbolName: "wifi", accessibilityDescription: "Wi-Fi")
     private let model: UniFiModel
     private var history = false
+    private var lastLayoutHistory: Bool?
     private var historyPeriod = UniFiPeriod.day
     private let historyPeriods: [UniFiPeriod] = [.day, .week, .month]
     private let site = DashboardStyle.label(size: 12, weight: .semibold)
@@ -70,25 +73,27 @@ final class UniFiView: FlippedView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func refresh() {
-        site.stringValue = model.configuration?.site.displayName ?? "UniFi"
-        site.toolTip = site.stringValue
-        period.selectItem(at: historyPeriods.firstIndex(of: historyPeriod) ?? 0)
+        let siteName = model.configuration?.site.displayName ?? "UniFi"
+        DashboardStyle.setText(site, siteName)
+        if site.toolTip != siteName { site.toolTip = siteName }
+        let selectedIndex = historyPeriods.firstIndex(of: historyPeriod) ?? 0
+        if period.indexOfSelectedItem != selectedIndex { period.selectItem(at: selectedIndex) }
         refreshButton.isEnabled = !model.isRefreshing
-        heading.stringValue = history ? "SITE DOWNLOAD COST" : "TODAY'S SITE DOWNLOAD COST"
+        DashboardStyle.setText(heading, history ? "SITE DOWNLOAD COST" : "TODAY'S SITE DOWNLOAD COST")
         if let report = model.report {
-            cost.stringValue = Display.euros(report.fee, precise: true)
-            tariff.stringValue = "↓ \(Display.bytes(report.traffic.received)) × €0.055 / GB"
+            DashboardStyle.setText(cost, Display.euros(report.fee, precise: true))
+            DashboardStyle.setText(tariff, "↓ \(Display.bytes(report.traffic.received)) × €0.055 / GB")
             downloads.update(bytes: report.traffic.received, rate: history ? nil : model.rate?.received)
             uploads.update(bytes: report.traffic.sent, rate: history ? nil : model.rate?.sent)
             let start = report.buckets.first!.start.formatted(date: history ? .abbreviated : .omitted, time: .shortened)
             let end = report.buckets.last!.end.formatted(date: history ? .abbreviated : .omitted, time: .shortened)
             let partial = report.coveredSeconds + 1 < report.window.duration ? " · partial coverage" : ""
-            coverage.stringValue = model.error ?? "WAN usage: \(start) to \(end)\(partial)\n\(TimeZone.current.identifier)\(history ? " · completed intervals" : " · current interval still updating")"
+            DashboardStyle.setText(coverage, model.error ?? "WAN usage: \(start) to \(end)\(partial)\n\(TimeZone.current.identifier)\(history ? " · completed intervals" : " · current interval still updating")")
             coverage.textColor = model.error == nil ? .secondaryLabelColor : .systemOrange
         } else {
-            cost.stringValue = model.isRefreshing ? "Loading…" : "Unavailable"
-            tariff.stringValue = "€0.055 / GB of site downloads"
-            coverage.stringValue = model.error ?? "Waiting for controller-reported WAN usage."
+            DashboardStyle.setText(cost, model.isRefreshing ? "Loading…" : "Unavailable")
+            DashboardStyle.setText(tariff, "€0.055 / GB of site downloads")
+            DashboardStyle.setText(coverage, model.error ?? "Waiting for controller-reported WAN usage.")
             coverage.textColor = model.error == nil ? .secondaryLabelColor : .systemOrange
         }
         downloads.isHidden = model.report == nil
@@ -107,19 +112,24 @@ final class UniFiView: FlippedView, NSTableViewDataSource, NSTableViewDelegate {
                 if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? UsageRowView { configure(cell, row: row) }
             }
         }
-        scope.stringValue = model.clientsReport?.includesLAN == false
+        DashboardStyle.setText(scope, model.clientsReport?.includesLAN == false
             ? "Internet traffic attributed to each client by UniFi."
-            : "Client traffic includes LAN. These costs do not add up to the WAN bill."
-        scope.toolTip = "Legacy client history uses the device's last known wired or wireless connection to interpret download direction. Devices that change connection type may have mixed counters."
-        empty.stringValue = model.clientsError ?? (model.isRefreshing ? "Reading client history…" : "No client history is available for this period.")
+            : "Client traffic includes LAN. These costs do not add up to the WAN bill.")
+        let scopeTip = "Legacy client history uses the device's last known wired or wireless connection to interpret download direction. Devices that change connection type may have mixed counters."
+        if scope.toolTip != scopeTip { scope.toolTip = scopeTip }
+        DashboardStyle.setText(empty, model.clientsError ?? (model.isRefreshing ? "Reading client history…" : "No client history is available for this period."))
         empty.isHidden = !clients.isEmpty
         let old = model.report.map { Date().timeIntervalSince($0.fetchedAt) > max(180, Double(model.refreshInterval) * 3) } ?? true
         let cached = model.error != nil || old || (!history && model.isTodayStale)
-        state.stringValue = model.clientsError != nil && !clients.isEmpty ? "Cached client history · \(model.clientsError!)"
+        let stateText = model.clientsError != nil && !clients.isEmpty ? "Cached client history · \(model.clientsError!)"
             : "\(cached ? "Cached usage" : "Refresh every \(model.refreshInterval) s") · usage follows controller reporting"
+        DashboardStyle.setText(state, stateText)
         state.textColor = cached || model.clientsError != nil ? .systemOrange : .secondaryLabelColor
-        state.toolTip = state.stringValue
-        needsLayout = true
+        if state.toolTip != stateText { state.toolTip = stateText }
+        if lastLayoutHistory != history {
+            lastLayoutHistory = history
+            needsLayout = true
+        }
     }
 
     private func configure(_ cell: UsageRowView, row: Int) {
@@ -131,7 +141,7 @@ final class UniFiView: FlippedView, NSTableViewDataSource, NSTableViewDelegate {
             detail: "↓ \(Display.bytes(usage.report.traffic.received)) · ↑ \(Display.bytes(usage.report.traffic.sent))",
             amount: Display.applicationEuros(usage.fee),
             secondary: rate.map { "↓ \(Display.bytes($0.received))/s · ↑ \(Display.bytes($0.sent))/s" } ?? connection,
-            icon: NSImage(systemSymbolName: station?.wired == true ? "desktopcomputer" : "wifi", accessibilityDescription: connection),
+            icon: station?.wired == true ? Self.wiredIcon : Self.wifiIcon,
             help: "\(station?.name ?? usage.id) · \(connection)\n\(usage.id)\n\(model.period.title): download cost at €0.055/GB")
     }
 

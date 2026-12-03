@@ -67,3 +67,14 @@ import Testing
     let second = parser.append(Data(",bytes_out,bytes_in,\n".utf8), at: date.addingTimeInterval(4))
     #expect(second[0].processes[0].traffic == Traffic(received: 20, sent: 3))
 }
+
+@Test func nettopParserHandlesCRLFEmptyLinesOverflowAndZeroTraffic() {
+    var parser = NettopParser()
+    let date = Date(timeIntervalSince1970: 200)
+    let payload = "\r\n,bytes_in,bytes_out,\r\nidle.10,0,0,\r\noverflow.11,99999999999999999999999999,1,\r\nvalid.12,4096,1024,\r\n,bytes_in,bytes_out,\r\n"
+    let snapshots = parser.append(Data(payload.utf8), at: date)
+    #expect(snapshots.count == 1)
+    #expect(snapshots[0].processes.count == 2)
+    #expect(snapshots[0].processes[0] == ProcessTraffic(pid: 10, name: "idle", traffic: Traffic(received: 0, sent: 0)))
+    #expect(snapshots[0].processes[1] == ProcessTraffic(pid: 12, name: "valid", traffic: Traffic(received: 4096, sent: 1024)))
+}

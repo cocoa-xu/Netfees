@@ -5,6 +5,10 @@ import NetFeesCore
 enum DashboardStyle {
     static let accent = NSColor(srgbRed: 0.95, green: 0.35, blue: 0.24, alpha: 1)
 
+    static func setText(_ field: NSTextField, _ value: String) {
+        if field.stringValue != value { field.stringValue = value }
+    }
+
     static func label(_ text: String = "", size: CGFloat = 11, weight: NSFont.Weight = .regular,
                       color: NSColor = .labelColor, monospaced: Bool = false) -> NSTextField {
         let field = NSTextField(labelWithString: text)
@@ -59,9 +63,11 @@ final class TrafficCard: DashboardCard {
     required init?(coder: NSCoder) { nil }
 
     func update(bytes: UInt64, rate: UInt64?) {
-        amount.stringValue = Display.bytes(bytes)
-        speed.stringValue = rate.map { "\(Display.bytes($0))/s" } ?? ""
-        speed.isHidden = rate == nil
+        DashboardStyle.setText(amount, Display.bytes(bytes))
+        let speedText = rate.map { "\(Display.bytes($0))/s" } ?? ""
+        DashboardStyle.setText(speed, speedText)
+        let hidden = rate == nil
+        if speed.isHidden != hidden { speed.isHidden = hidden }
     }
 
     override func layout() {
@@ -73,11 +79,19 @@ final class TrafficCard: DashboardCard {
 }
 
 final class WeekChartView: FlippedView {
+    private static let labelAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 9),
+        .foregroundColor: NSColor.secondaryLabelColor
+    ]
     private var days: [String] = []
     private var records: [String: DailyRecord] = [:]
     private var today = ""
 
     func update(days: [String], records: [String: DailyRecord], today: String) {
+        let sameDays = self.days == days && self.today == today
+        if sameDays && days.allSatisfy({ self.records[$0]?.downloadBytes == records[$0]?.downloadBytes }) {
+            return
+        }
         self.days = days
         self.records = records
         self.today = today
@@ -104,8 +118,7 @@ final class WeekChartView: FlippedView {
                              xRadius: 3, yRadius: 3).fill()
             }
             let label = String(day.suffix(5)) as NSString
-            let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9), .foregroundColor: NSColor.secondaryLabelColor]
-            label.draw(at: NSPoint(x: center - label.size(withAttributes: attributes).width / 2, y: graphHeight + 4), withAttributes: attributes)
+            label.draw(at: NSPoint(x: center - label.size(withAttributes: Self.labelAttributes).width / 2, y: graphHeight + 4), withAttributes: Self.labelAttributes)
         }
     }
 
@@ -135,14 +148,19 @@ final class UsageRowView: NSTableCellView {
     required init?(coder: NSCoder) { nil }
 
     func update(name: String, detail: String, amount: String, secondary: String = "", icon: NSImage? = nil, help: String? = nil) {
-        self.name.stringValue = name
-        self.detail.stringValue = detail
-        self.amount.stringValue = amount
-        self.secondary.stringValue = secondary
-        self.icon.image = icon
-        self.icon.isHidden = icon == nil
-        toolTip = help
-        needsLayout = true
+        let hadIconHidden = self.icon.isHidden
+        let hadSecondaryEmpty = self.secondary.stringValue.isEmpty
+        DashboardStyle.setText(self.name, name)
+        DashboardStyle.setText(self.detail, detail)
+        DashboardStyle.setText(self.amount, amount)
+        DashboardStyle.setText(self.secondary, secondary)
+        if self.icon.image !== icon { self.icon.image = icon }
+        let iconHidden = icon == nil
+        if self.icon.isHidden != iconHidden { self.icon.isHidden = iconHidden }
+        if toolTip != help { toolTip = help }
+        if hadIconHidden != iconHidden || hadSecondaryEmpty != secondary.isEmpty {
+            needsLayout = true
+        }
     }
 
     override func layout() {
