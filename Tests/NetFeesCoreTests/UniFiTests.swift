@@ -128,6 +128,21 @@ private let unifiWindow = DateInterval(start: unifiStart, duration: 7200)
     #expect(report.clients[0].report.coveredSeconds == 300)
 }
 
+@Test func unifiModernClientHistorySumsApplicationAndOtherBytesAndHandlesPartialBuckets() throws {
+    let data = Data(#"[{"siteId":"site123","clientId":"AA:BB:CC:DD:EE:01","series":[{"timestamp":1800000000000,"duration":300000,"rxApplicationBytes":1000.6,"txApplicationBytes":200.2,"rxOtherBytes":50.1,"txOtherBytes":10.0},{"timestamp":1800000300000,"duration":300000,"rxOtherBytes":25,"txOtherBytes":5},{"timestamp":1800000600000,"duration":300000}]}]"#.utf8)
+    let report = try UniFiParser.clients([data], modern: true, site: unifiSite, stations: [:], period: .day, window: unifiWindow)
+    #expect(!report.includesLAN)
+    #expect(report.clients.count == 1)
+    #expect(report.clients[0].id == "aa:bb:cc:dd:ee:01")
+    #expect(report.clients[0].report.traffic == Traffic(received: 1075, sent: 215))
+    #expect(report.clients[0].report.coveredSeconds == 600)
+
+    let invalid = Data(#"[{"siteId":"site123","clientId":"aa:bb:cc:dd:ee:01","series":[{"timestamp":1800000000000,"duration":300000,"rxApplicationBytes":-1,"txApplicationBytes":10}]}]"#.utf8)
+    #expect(throws: (any Error).self) {
+        try UniFiParser.clients([invalid], modern: true, site: unifiSite, stations: [:], period: .day, window: unifiWindow)
+    }
+}
+
 @Test func unifiRefusesRedirectsBeforeForwardingTheAPIKey() async throws {
     let endpoint = try UniFiEndpoint("https://console.example")
     let transport = UniFiTransport(endpoint: endpoint)
